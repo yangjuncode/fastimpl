@@ -137,8 +137,10 @@ type Client struct {
 	projectPath string
 	// projectID 是 REST 使用的数字项目 ID。
 	projectID int
-	// username 是当前 glab 登录用户，用于领取判定。
+	// username 是当前 glab 登录用户，用于领取判定；userID 是替换 assignee
+	// 时 REST API 需要的数字 ID。
 	username string
+	userID   int64
 	// repoMu 保护 repoRefs：scheduler 会并行执行多个任务的 forge 调用。
 	// repoRefs 缓存跨项目工作项的 project id → "host/path" 引用。
 	repoMu   sync.Mutex
@@ -175,12 +177,13 @@ func NewClient(ctx context.Context, runner Runner, dir, wantHost, wantPath strin
 		return nil, fmt.Errorf("read current user: %w", err)
 	}
 	var user struct {
+		ID       int64  `json:"id"`
 		Username string `json:"username"`
 	}
 	if err := json.Unmarshal(userJSON, &user); err != nil {
 		return nil, fmt.Errorf("decode current user: %w", err)
 	}
-	if user.Username == "" {
+	if user.Username == "" || user.ID == 0 {
 		return nil, errors.New("current user is unknown")
 	}
 	return &Client{
@@ -191,6 +194,7 @@ func NewClient(ctx context.Context, runner Runner, dir, wantHost, wantPath strin
 		projectPath: project.PathWithNamespace,
 		projectID:   project.ID,
 		username:    user.Username,
+		userID:      user.ID,
 		repoRefs:    map[int]string{},
 	}, nil
 }
@@ -270,6 +274,7 @@ func (c *Client) IssueState(ctx context.Context, projectID, iid int) (forge.Issu
 			continue
 		}
 		for _, a := range w.Assignees.Nodes {
+			info.Assignees = append(info.Assignees, a.Username)
 			if strings.EqualFold(a.Username, c.username) {
 				assignedToMe = true
 			} else {
@@ -552,6 +557,23 @@ func (c *Client) issueCmd(ctx context.Context, projectID, iid int, argv ...strin
 // 指派；被他人领取的任务不得启动。
 func (c *Client) Claim(ctx context.Context, projectID, iid int) error {
 	return c.issueCmd(ctx, projectID, iid, "update", strconv.Itoa(iid), "--assignee", "+"+c.username)
+}
+
+// ReassignToMe 把 issue 的指派人替换为当前用户。GitLab REST 的
+// assignee_ids 是替换语义；它只用于人工确认的接管，正常调度仍使用加法 Claim。
+func (c *Client) ReassignToMe(ctx context.Context, projectID, iid int) error {
+	if c.userID == 0 {
+		return errors.New("current GitLab user id is unknown")
+	}
+	payload, err := json.Marshal(map[string][]int64{"assignee_ids": {c.userID}})
+	if err != nil {
+		return fmt.Errorf("encode reassignment: %w", err)
+	}
+	_, err = c.apiStdin(ctx, payload, "-X", "PUT", fmt.Sprintf("projects/%s/issues/%d", c.projectScope(projectID), iid))
+	if err != nil {
+		return fmt.Errorf("reassign issue %d!%d to current user: %w", projectID, iid, err)
+	}
+	return nil
 }
 
 // note 是 GitLab note 的 REST 视图。

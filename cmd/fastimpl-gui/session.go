@@ -182,6 +182,10 @@ type session struct {
 	// previewFn 是目录预览，测试用它替换 app.PreviewPaths；nil 表示用
 	// app.PreviewPaths。
 	previewFn func(context.Context, app.Options) (app.PathsPreview, error)
+	// controlNodeFn/reclaimPreviewFn 是节点人工操作的测试 seam；生产为 nil，
+	// 走真实 scheduler。它们必须尽快返回并通过 done 回调报告异步结果。
+	controlNodeFn    func(graph.Key, scheduler.NodeAction, func(string, error))
+	reclaimPreviewFn func(graph.Key, func(scheduler.ReclaimPreview, error))
 	// 目录预览结果：能解析的都已填好，缺的那一项在对应 Err 里。
 	paths                    app.Paths
 	pathsReady               bool
@@ -961,21 +965,65 @@ func progressMessage(p graph.BuildProgress) string {
 // ControlNode 把图上的人工操作转交给 scheduler。操作在后台执行，结果写进
 // 运行日志；scheduler 的下一次快照刷新会同步图状态。
 func (s *session) ControlNode(key graph.Key, action scheduler.NodeAction) {
+	s.ControlNodeWithResult(key, action, nil)
+}
+
+// ControlNodeWithResult 同 ControlNode，但把后台操作结果交给回调。回调在
+// 后台 goroutine 中运行，调用方必须自行投递到界面线程。
+func (s *session) ControlNodeWithResult(key graph.Key, action scheduler.NodeAction, done func(string, error)) {
+	if s.controlNodeFn != nil {
+		s.controlNodeFn(key, action, done)
+		return
+	}
 	s.mu.Lock()
 	sched, writer := s.sched, s.writer
 	s.mu.Unlock()
-	if sched == nil || writer == nil {
+	if sched == nil {
+		if done != nil {
+			done("", fmt.Errorf("当前没有运行中的调度器"))
+		}
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		timeout := 10 * time.Second
+		if action == scheduler.NodeActionReclaim {
+			timeout = 30 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		msg, err := sched.ControlNode(ctx, key, action)
-		if err != nil {
-			fmt.Fprintf(writer, "time=%s level=WARN msg=%q err=%q\n", time.Now().Format(time.RFC3339), "node control failed", err.Error())
-			return
+		if writer != nil {
+			if err != nil {
+				fmt.Fprintf(writer, "time=%s level=WARN msg=%q err=%q\n", time.Now().Format(time.RFC3339), "node control failed", err.Error())
+			} else {
+				fmt.Fprintf(writer, "time=%s level=INFO msg=%q key=%q action=%q\n", time.Now().Format(time.RFC3339), msg, key.String(), action)
+			}
 		}
-		fmt.Fprintf(writer, "time=%s level=INFO msg=%q key=%q action=%q\n", time.Now().Format(time.RFC3339), msg, key.String(), action)
+		if done != nil {
+			done(msg, err)
+		}
+	}()
+}
+
+// ReclaimPreview 在后台读取重新认领确认框需要的远端现场。回调在后台
+// goroutine 中运行，调用方必须自行投递到界面线程。
+func (s *session) ReclaimPreview(key graph.Key, done func(scheduler.ReclaimPreview, error)) {
+	if s.reclaimPreviewFn != nil {
+		s.reclaimPreviewFn(key, done)
+		return
+	}
+	s.mu.Lock()
+	sched := s.sched
+	s.mu.Unlock()
+	if sched == nil {
+		done(scheduler.ReclaimPreview{}, fmt.Errorf("当前没有运行中的调度器"))
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		preview, err := sched.ReclaimPreview(ctx, key)
+		done(preview, err)
 	}()
 }
 

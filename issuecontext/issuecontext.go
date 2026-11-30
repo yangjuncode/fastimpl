@@ -200,7 +200,7 @@ func writeFileAtomic(path, text string) error {
 
 // claimNoise 匹配 fastimpl 跨机器认领协议评论。它们只服务调度仲裁，
 // 对实现任务没有信息量。
-var claimNoise = regexp.MustCompile(`^fastimpl-claim/v1\s+(claim|release)\s+\S+\s+\S+\s*$`)
+var claimNoise = regexp.MustCompile(`^fastimpl-claim/v1\s+(claim|release|takeover)\s+\S+\s+\S+\s*$`)
 
 func usefulComments(comments []forge.IssueComment) []forge.IssueComment {
 	out := make([]forge.IssueComment, 0, len(comments))

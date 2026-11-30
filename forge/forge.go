@@ -15,6 +15,8 @@ type IssueInfo struct {
 	AssignedToMe bool
 	// AssignedToOther 表示已指派给当前用户以外的人。
 	AssignedToOther bool
+	// Assignees 是当前全部指派人的登录名，供人工接管确认与审计展示。
+	Assignees []string
 	// InFlight 表示看板 status 为进行中且未指派给当前用户——他人或
 	// 别的 agent 正在处理，不应抢占；仅在 Open 时才可能为 true。
 	InFlight bool
@@ -48,6 +50,9 @@ type Forge interface {
 	IssueComments(ctx context.Context, projectID, iid int) ([]IssueComment, error)
 	// Claim 把 issue 指派给当前用户。
 	Claim(ctx context.Context, projectID, iid int) error
+	// ReassignToMe 把 issue 的指派人替换为当前用户；只用于人工确认的接管，
+	// 正常调度必须使用加法 Claim，不能偷偷移除他人指派。
+	ReassignToMe(ctx context.Context, projectID, iid int) error
 	// MarkInProgress 把 issue 的看板状态置为进行中（尽力而为：
 	// 实例不支持该功能时调用方降级为 warn，不阻塞任务）。
 	MarkInProgress(ctx context.Context, projectID, iid int) error

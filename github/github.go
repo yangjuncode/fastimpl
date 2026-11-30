@@ -136,6 +136,15 @@ func (i Issue) AssignedToOther(login string) bool {
 	return false
 }
 
+// AssigneeLogins 返回当前全部指派人登录名。
+func (i Issue) AssigneeLogins() []string {
+	out := make([]string, 0, len(i.Assignees))
+	for _, a := range i.Assignees {
+		out = append(out, a.Login)
+	}
+	return out
+}
+
 // inFlightStatuses 是原生 status 中"已被占用"的枚举名：
 // In progress 正在处理、In review 已送审——接手会与现有人冲突。
 // GitHub status 是固定系统枚举，按名判定即可。
@@ -470,6 +479,7 @@ func (c *Client) IssueState(ctx context.Context, repoID, num int) (forge.IssueIn
 		Open:            iss.IsOpen(),
 		AssignedToMe:    iss.AssignedToMe(c.login),
 		AssignedToOther: iss.AssignedToOther(c.login),
+		Assignees:       iss.AssigneeLogins(),
 		InFlight:        iss.IsOpen() && iss.InFlight(c.login),
 		DoneOnBoard:     iss.DoneOnBoard(),
 	}, nil
@@ -485,6 +495,17 @@ func (c *Client) Claim(ctx context.Context, repoID, num int) error {
 	}
 	return c.apiJSON(ctx, map[string][]string{"assignees": {c.login}},
 		"-X", "POST", fmt.Sprintf("repos/%s/issues/%d/assignees", path, num))
+}
+
+// ReassignToMe 把 issue 的指派人替换为当前用户。PATCH issue 的 assignees
+// 是替换语义；它只用于人工确认的接管，正常调度仍使用加法 Claim。
+func (c *Client) ReassignToMe(ctx context.Context, repoID, num int) error {
+	path, err := c.repoPath(ctx, repoID)
+	if err != nil {
+		return err
+	}
+	return c.apiJSON(ctx, map[string][]string{"assignees": {c.login}},
+		"-X", "PATCH", fmt.Sprintf("repos/%s/issues/%d", path, num))
 }
 
 // IssueComments 按服务端顺序读出 issue 的全部评论。--paginate 的输出

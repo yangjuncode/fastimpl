@@ -126,6 +126,29 @@ func TestClaimAdditiveViaREST(t *testing.T) {
 	}
 }
 
+// TestReassignToMeViaRESTPatch 人工接管用 PATCH issue 的替换语义，
+// body 只含当前用户；这与正常加法 Claim 的 POST assignees 明确分开。
+func TestReassignToMeViaRESTPatch(t *testing.T) {
+	r := &fakeRunner{out: map[string][]byte{}}
+	if err := newTestClient(r).ReassignToMe(context.Background(), 7, 9); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(r.calls[0], " ")
+	want := "api --hostname github.example.com -X PATCH repos/owner/name/issues/9 --input -"
+	if got != want {
+		t.Fatalf("reassign call = %q, want %q", got, want)
+	}
+	var body struct {
+		Assignees []string `json:"assignees"`
+	}
+	if err := json.Unmarshal(r.stdins[0], &body); err != nil {
+		t.Fatalf("reassign body %q is not JSON: %v", r.stdins[0], err)
+	}
+	if len(body.Assignees) != 1 || body.Assignees[0] != "me" {
+		t.Fatalf("reassign body = %q, want only the current login", r.stdins[0])
+	}
+}
+
 // TestCloseViaRESTPatch 关闭走同 repo 的 PATCH state=closed：gh issue close
 // 没有 --hostname 参数。
 func TestCloseViaRESTPatch(t *testing.T) {
@@ -181,5 +204,8 @@ func TestAssignedToMeEqualFold(t *testing.T) {
 	}
 	if !info.AssignedToMe || info.AssignedToOther {
 		t.Fatalf("info = %+v, want assigned to me", info)
+	}
+	if len(info.Assignees) != 1 || info.Assignees[0] != "ME" {
+		t.Fatalf("assignees = %v, want ME", info.Assignees)
 	}
 }

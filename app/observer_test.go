@@ -189,6 +189,9 @@ func (unexpectedForge) IssueComments(context.Context, int, int) ([]forge.IssueCo
 func (unexpectedForge) Claim(context.Context, int, int) error {
 	return errors.New("unexpected forge use")
 }
+func (unexpectedForge) ReassignToMe(context.Context, int, int) error {
+	return errors.New("unexpected forge use")
+}
 func (unexpectedForge) MarkInProgress(context.Context, int, int) error {
 	return errors.New("unexpected forge use")
 }

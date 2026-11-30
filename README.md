@@ -72,7 +72,7 @@
 
 真正调度的运行在建图的同时还会并行预取每个入图 issue 的正文与评论，
 并物化到 `<系统 temp 目录>/<项目名>-issues/<projectID>-<IID>.md`
-（Linux 默认即 `/tmp/<项目名>-issues/`）。fastimpl 自己的 claim/release
+（Linux 默认即 `/tmp/<项目名>-issues/`）。fastimpl 自己的 claim/release/takeover
 协议评论、运行状态备注与 forge 系统自动状态变更会被过滤。评论读取失败
 不会阻断建图：正文仍写入快照并在文件里标注评论缺失。`-print` 是只读导出路径，不做
 这批额外预取。快照用于 worker 启动加速，不是调度正确性前提。
@@ -355,6 +355,12 @@ usage: fastimpl-gui [-version] [-j N] [-config path] [-template path]
   区分已关闭 / 等待前置 / 可开始工作（ready）/ 运行中 / 集成中 /
   已集成 / 需要处理 / 远端进行中；画布可平移缩放（右上角工具有
   放大/缩小/适应窗口）。
+- 右键落在“需要处理”或“失败”节点上会打开人工操作菜单（普通节点、
+  已关闭节点与空白画布不会打开）。除刷新、停止、取消、重新调度外，
+  “重新认领给我”用于处理 stale claim/他人占用：它会先打开确认框，
+  后台重读 issue assignee、看板占用与活跃 `fastimpl-claim/v1` 评论；
+  用户确认原 worker 已停止后才由 scheduler 串行执行 takeover、替换
+  assignee 并把节点重新放入调度队列。该动作不是强制抢占活跃 worker。
 - 每个有终端的任务一个 tab，按 `graph.Key` 去重；标题是 issue 号加本轮
   开始时间（如 `#9 · 17:20:03`，集成分支终端带“集成”前缀）。hover 或
   键盘聚焦 tab 会显示 tooltip：issue 号、标题、开始/结束时间、已工作时间
@@ -563,19 +569,27 @@ worker；不同机器之间用 **issue 评论里的认领标记**做尽力仲裁
   ```
   fastimpl-claim/v1 claim <instance-id> <claim-id>
   fastimpl-claim/v1 release <instance-id> <claim-id>
+  fastimpl-claim/v1 takeover <instance-id> <claim-id>
   ```
 
   仲裁按服务端 `created_at` 升序、同时间按评论 ID 升序；同一
   (author, instance, claim-id) 保留首次出现的位置，`release` 只对已经
   出现过的同作者认领立墓碑，重复 release 幂等，重复 claim 不会让已释放
-  的认领复活。机器 ID 是稳定的；active recovery 不会绕过远端 claim 仲裁。接管前必须确认
-  原 supervisor 已死亡，且原 claim 仍有效、最早且未被释放。
+  的认领复活。`takeover` 是人工接管墓碑：它可以退役更早出现的指定
+  instance/claim-id（不限原作者），但不影响之后才发布的新 claim；它本身
+  也不表示新的认领，新的 claim 仍由正常调度路径发布。机器 ID 是稳定的；
+  active recovery 不会绕过远端 claim 仲裁。接管前必须确认原 supervisor
+  已死亡，且原 claim 仍有效、最早且未被释放。
 - **已知限制**：评论 API 没有原子互斥，仲裁是尽力而为——两个实例可能
   短暂同时运行，直到某次复查才发现并让后到者退出；直接在网页上并发
   人工操作同样不受该协议约束。
-- **遗留认领不会自动过期**：看到 `issue already claimed elsewhere` 的
-  告警时，先确认对应实例的 worker 确实已经不在跑，再**手工删除**那条
-  `fastimpl-claim/v1 claim …` 评论。
+- **遗留认领不会自动过期**：看到 `issue already claimed` 的告警时，
+  先确认对应实例的 worker 确实已经不在跑，再在 GUI 中右键该
+  “需要处理/失败”节点并选择“重新认领给我”。确认框会列出当前
+  assignee、看板占用与活跃 claim；确认后 fastimpl 追加 takeover 墓碑
+  评论、把 issue 重新指派给当前用户并重新入队。旧 claim 评论不删除，
+  takeover 评论也保留，两者共同构成审计轨迹。不要把该动作用于仍活跃
+  的 worker；如果原 worker 仍在运行，接管可能造成两个 worker 同时工作。
 - **遗留本地锁**：如果旁边存在可核验的 active metadata，且 metadata 里的
   supervisor 已死亡，fastimpl 会在身份/claim/终端全部通过后偷回该锁并接管；
   没有 metadata、metadata 不安全或 supervisor 状态不明时不会抢锁。此时确认旧
@@ -583,8 +597,10 @@ worker；不同机器之间用 **issue 评论里的认领标记**做尽力仲裁
   `.adopt` 文件只是 flock 载体，本身不表示锁被持有，通常无需删除。
 - **两边都保留的情况**：如果 fastimpl 无法确认 worker 已停止（启动结果
   不明确、停止失败），会同时保留本地锁与 claim 评论，并打印终端名、
-  锁路径、issue 与 claim token。按提示先确认对应 worker 已停止，再删
-  那条 claim 评论与本地锁。
+  锁路径、issue 与 claim token。按提示先确认对应 worker 已停止。远端
+  claim/assignee 用 GUI 的“重新认领给我”接管；本机遗留锁仍需按提示
+  确认安全后手工清理（并同时清理对应 `.active.json`），否则重新调度会被
+  本地锁再次挡住。
 
 ## 安全约定
 

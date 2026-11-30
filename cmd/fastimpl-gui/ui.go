@@ -96,6 +96,15 @@ type model struct {
 	// 针对的节点，避免菜单打开后指针移走导致动作打错节点。
 	graphMenuOpen *core.Signal[bool]
 	graphMenuKey  *core.Signal[string]
+	// reclaim* 控制“重新认领给我”确认框；preview 由后台 goroutine 读取，
+	// seq 丢弃关闭/切换节点后迟到的结果。
+	reclaimOpen    *core.Signal[bool]
+	reclaimLoading *core.Signal[bool]
+	reclaimBusy    *core.Signal[bool]
+	reclaimKey     *core.Signal[string]
+	reclaimError   *core.Signal[string]
+	reclaimPreview *core.Signal[*scheduler.ReclaimPreview]
+	reclaimSeq     uint64
 	// logCopied/termCopied 与 logSaved/termSaved 在复制/保存成功后短暂为真，
 	// 把按钮文字变成"已复制"/"已保存"；用模型级信号是因为页面随状态刷新重建，
 	// 局部信号会丢。
@@ -126,29 +135,35 @@ const (
 func newModel(cx *core.Scope, s *session, opts app.Options) *model {
 	m := &model{
 		cx: cx, session: s, opts: opts, initialOpts: opts,
-		rev:           core.NewSignal(cx, 0),
-		structureRev:  core.NewSignal(cx, 0),
-		termsRev:      core.NewSignal(cx, 0),
-		candidatesRev: core.NewSignal(cx, 0),
-		issueText:     core.NewSignal(cx, ""),
-		workText:      core.NewSignal(cx, ""),
-		repoText:      core.NewSignal(cx, ""),
-		treeText:      core.NewSignal(cx, ""),
-		pathSaveHint:  core.NewSignal(cx, ""),
-		settingsOpen:  core.NewSignal(cx, false),
-		tab:           core.NewSignal(cx, pageGraph),
-		selected:      core.NewSignal(cx, ""),
-		graphMenuOpen: core.NewSignal(cx, false),
-		graphMenuKey:  core.NewSignal(cx, ""),
-		cam:           &camera.State{},
-		flowState:     &uiflow.State{},
-		now:           core.NewSignal(cx, cx.WallTime()),
-		logScroll:     &core.Ref{},
-		logFollowing:  core.NewSignal(cx, true),
-		logCopied:     core.NewSignal(cx, false),
-		termCopied:    core.NewSignal(cx, false),
-		logSaved:      core.NewSignal(cx, false),
-		termSaved:     core.NewSignal(cx, false),
+		rev:            core.NewSignal(cx, 0),
+		structureRev:   core.NewSignal(cx, 0),
+		termsRev:       core.NewSignal(cx, 0),
+		candidatesRev:  core.NewSignal(cx, 0),
+		issueText:      core.NewSignal(cx, ""),
+		workText:       core.NewSignal(cx, ""),
+		repoText:       core.NewSignal(cx, ""),
+		treeText:       core.NewSignal(cx, ""),
+		pathSaveHint:   core.NewSignal(cx, ""),
+		settingsOpen:   core.NewSignal(cx, false),
+		tab:            core.NewSignal(cx, pageGraph),
+		selected:       core.NewSignal(cx, ""),
+		graphMenuOpen:  core.NewSignal(cx, false),
+		graphMenuKey:   core.NewSignal(cx, ""),
+		reclaimOpen:    core.NewSignal(cx, false),
+		reclaimLoading: core.NewSignal(cx, false),
+		reclaimBusy:    core.NewSignal(cx, false),
+		reclaimKey:     core.NewSignal(cx, ""),
+		reclaimError:   core.NewSignal(cx, ""),
+		reclaimPreview: core.NewSignal(cx, (*scheduler.ReclaimPreview)(nil)),
+		cam:            &camera.State{},
+		flowState:      &uiflow.State{},
+		now:            core.NewSignal(cx, cx.WallTime()),
+		logScroll:      &core.Ref{},
+		logFollowing:   core.NewSignal(cx, true),
+		logCopied:      core.NewSignal(cx, false),
+		termCopied:     core.NewSignal(cx, false),
+		logSaved:       core.NewSignal(cx, false),
+		termSaved:      core.NewSignal(cx, false),
 	}
 	m.post = cx.Post
 	// 轻量界面时钟只更新一个信号；tooltip 通过它重算工作时长。root scope
@@ -410,6 +425,7 @@ func (m *model) build() core.Node {
 			Children: []core.Node{m.tabs(), m.body()}},
 		m.pathsBar(),
 		m.settingsDialog(),
+		m.reclaimDialog(),
 	}}
 }
 
@@ -1010,7 +1026,154 @@ func (m *model) graphContextMenu(trigger core.Node) core.Node {
 			item("停止", lucide.Square, scheduler.NodeActionStop, "node-stop"),
 			item("取消", lucide.CircleX, scheduler.NodeActionCancel, "node-cancel"),
 			item("重新调度", lucide.RotateCcw, scheduler.NodeActionRestart, "node-restart"),
+			ui.MenuItem{Text: "重新认领给我", Icon: lucide.UserCheck, TestID: "node-reclaim", OnSelect: m.openReclaimDialog},
 		}}
+}
+
+// openReclaimDialog 打开“重新认领给我”确认框，并在后台读取最新远端现场。
+func (m *model) openReclaimDialog() {
+	id := m.graphMenuKey.GetUntracked()
+	key, ok := parseGraphKey(id)
+	if !ok {
+		return
+	}
+	m.reclaimSeq++
+	seq := m.reclaimSeq
+	m.reclaimKey.Set(id)
+	m.reclaimPreview.Set(nil)
+	m.reclaimError.Set("")
+	m.reclaimLoading.Set(true)
+	m.reclaimOpen.Set(true)
+	m.session.ReclaimPreview(key, func(preview scheduler.ReclaimPreview, err error) {
+		m.post(func() {
+			if seq != m.reclaimSeq {
+				return
+			}
+			m.reclaimLoading.Set(false)
+			if err != nil {
+				m.reclaimError.Set(err.Error())
+				return
+			}
+			m.reclaimError.Set("")
+			m.reclaimPreview.Set(&preview)
+		})
+	})
+}
+
+// closeReclaimDialog 关闭确认框并使迟到的预览结果失效。执行中的接管不取消，
+// busy 会保留到后台结果回来，避免用户重复提交同一接管。
+func (m *model) closeReclaimDialog() {
+	m.reclaimSeq++
+	m.reclaimOpen.Set(false)
+	m.reclaimLoading.Set(false)
+	m.reclaimError.Set("")
+}
+
+// confirmReclaim 执行确认后的接管。结果回来前按钮保持 busy；失败留在
+// 对话框里，成功则关闭并立即刷新本地快照。
+func (m *model) confirmReclaim() {
+	if m.reclaimBusy.GetUntracked() {
+		return
+	}
+	key, ok := parseGraphKey(m.reclaimKey.GetUntracked())
+	if !ok {
+		m.reclaimError.Set("无法识别要接管的节点")
+		return
+	}
+	seq := m.reclaimSeq
+	m.reclaimBusy.Set(true)
+	m.reclaimError.Set("")
+	m.session.ControlNodeWithResult(key, scheduler.NodeActionReclaim, func(_ string, err error) {
+		m.post(func() {
+			m.reclaimBusy.Set(false)
+			if seq != m.reclaimSeq || !m.reclaimOpen.GetUntracked() {
+				return
+			}
+			if err != nil {
+				m.reclaimError.Set(err.Error())
+				return
+			}
+			m.closeReclaimDialog()
+			m.sync()
+		})
+	})
+}
+
+// reclaimPreviewText 把确认框里的远端现场渲染成紧凑文本。
+func (m *model) reclaimPreviewText() string {
+	if m.reclaimLoading.Get() {
+		return "正在读取 issue 最新状态与认领评论…"
+	}
+	preview := m.reclaimPreview.Get()
+	if preview == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Issue：%s\n", preview.Key.String())
+	if !preview.Open {
+		b.WriteString("状态：已关闭；不能重新认领\n")
+	} else {
+		b.WriteString("状态：开放\n")
+	}
+	assignees := "无"
+	if len(preview.Assignees) > 0 {
+		assignees = strings.Join(preview.Assignees, ", ")
+	}
+	fmt.Fprintf(&b, "当前 assignee：%s\n", assignees)
+	if preview.InFlight {
+		b.WriteString("看板：进行中/占用\n")
+	}
+	if len(preview.ActiveClaims) == 0 {
+		b.WriteString("fastimpl claim：无活跃认领\n")
+	} else {
+		fmt.Fprintf(&b, "fastimpl claim：%d 条活跃认领将被 takeover\n", len(preview.ActiveClaims))
+		for _, claim := range preview.ActiveClaims {
+			fmt.Fprintf(&b, "- %s / %s（comment %d，%s）\n",
+				claim.Instance, claim.Token, claim.CommentID, claim.CreatedAt.Format("2006-01-02 15:04:05"))
+		}
+	}
+	if preview.Attention != "" {
+		fmt.Fprintf(&b, "\n当前节点原因：%s", preview.Attention)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// reclaimDialog 是重新认领的二次确认框。它只展示后台读取结果；真正的
+// 写操作仍由 scheduler 在任务 goroutine/控制通道里串行完成。
+func (m *model) reclaimDialog() core.Node {
+	colors := ui.ColorsOf(m.cx)
+	return ui.Dialog{
+		Open: m.reclaimOpen.Get,
+		OnOpenChange: func(open bool, _ base.Reason) {
+			if open {
+				m.reclaimOpen.Set(true)
+			} else {
+				m.closeReclaimDialog()
+			}
+		},
+		Title:       "重新认领给我",
+		Description: "确认后将替换 issue assignee，并用 takeover 评论退役当前活跃的 fastimpl claim。旧 claim 评论会保留作为审计记录。",
+		TestID:      "reclaim-dialog",
+		Style:       core.Style{Width: core.Pt(640)},
+		Children: []core.Node{
+			core.Text{ContentFunc: m.reclaimPreviewText, MaxLines: 14, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Text), TestID: "reclaim-preview"},
+			core.Text{Content: "如果原 worker 实际仍在运行，接管可能造成两个 worker 同时工作。请确认原处理者已经停止。",
+				MaxLines: 3, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Warn), TestID: "reclaim-warning"},
+			core.Show{When: func() bool { return m.reclaimError.Get() != "" }, Then: func(*core.Scope) core.Node {
+				return core.Text{ContentFunc: m.reclaimError.Get, MaxLines: 4, Style: ui.TypeCaption, StyleFunc: ui.Colored(colors.Danger), TestID: "reclaim-error"}
+			}},
+		},
+		Footer: []core.Node{
+			ui.Button{Text: "取消", Variant: ui.ButtonGhost, OnPress: m.closeReclaimDialog, TestID: "reclaim-cancel"},
+			ui.Button{Text: "接管并重新调度", Variant: ui.ButtonDanger, Icon: lucide.UserCheck,
+				Disabled: func() bool {
+					preview := m.reclaimPreview.Get()
+					return m.reclaimLoading.Get() || preview == nil || !preview.Open
+				},
+				Busy: m.reclaimBusy.Get, BusyLabel: "正在接管",
+				OnPress: m.confirmReclaim, TestID: "reclaim-confirm"},
+		},
+	}
 }
 
 // actionableHoveredNode 返回指针下允许人工处理的节点 ID。这里必须 untracked：

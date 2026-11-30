@@ -142,3 +142,51 @@ func TestAttentionRestartStopsTerminalAndRedispatches(t *testing.T) {
 	// 没有按预期清理/接管，测试需要失败而不是静默放过。
 	t.Fatal("task lock still exists after cancellation cleanup")
 }
+
+// TestAttentionTerminalStopIsIdempotentAcrossActions 锁住接管/重新调度的
+// 重试边界：第一次人工停止成功后，后续动作不能再对同一地址重复 Stop；
+// 否则“终端已停但远端接管失败”的重试会被第二次 Stop 的 not-found 错误卡住。
+func TestAttentionTerminalStopIsIdempotentAcrossActions(t *testing.T) {
+	f := &fakeForge{}
+	sessions := &fakeSessions{}
+	s, _, _ := runnableTask(t, f, sessions, nil)
+	key := graph.Key{ProjectID: 1, IID: 9}
+	finish := finishKeep
+	stopped := false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	results := make(chan taskResult, 1)
+	go func() {
+		results <- s.parkForAttention(ctx, key, "terminal-addr", "terminal-name", "", "", "", nil, nil, "problem", &finish, &stopped)
+	}()
+	waitFor(t, "attention control registered", func() bool { return s.attentionControlFor(key) != nil })
+
+	if _, err := s.ControlNode(ctx, key, NodeActionStop); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	waitFor(t, "terminal stopped once", func() bool {
+		sessions.mu.Lock()
+		defer sessions.mu.Unlock()
+		return len(sessions.stops) == 1
+	})
+	if _, err := s.ControlNode(ctx, key, NodeActionRestart); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	select {
+	case res := <-results:
+		if !res.restart {
+			t.Fatalf("park result = %+v, want restart", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("restart did not leave the attention park")
+	}
+	sessions.mu.Lock()
+	stops := append([]string(nil), sessions.stops...)
+	sessions.mu.Unlock()
+	if len(stops) != 1 || stops[0] != "terminal-addr" {
+		t.Fatalf("stops = %v, want exactly one stop of terminal-addr", stops)
+	}
+	if !stopped || finish != finishNone {
+		t.Fatalf("stopped=%v finish=%d, want stopped terminal with finishNone", stopped, finish)
+	}
+}

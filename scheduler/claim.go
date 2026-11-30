@@ -17,9 +17,10 @@ import (
 // 认领标记协议：issue 评论里的一行人类可读文本，可直接搜索。
 // issue 本身由页面上下文给出，标记里不重复 issue 号。
 const (
-	claimVersion = "fastimpl-claim/v1"
-	claimKindYes = "claim"
-	claimKindNo  = "release"
+	claimVersion      = "fastimpl-claim/v1"
+	claimKindYes      = "claim"
+	claimKindNo       = "release"
+	claimKindTakeover = "takeover"
 )
 
 // 认领相关的默认时间：发 claim 后的短等待、运行期复查间隔、
@@ -31,8 +32,8 @@ const (
 )
 
 // claimLineRE 是标记的严格单行格式：
-// fastimpl-claim/v1 claim|release <instance-id> <claim-id>。
-var claimLineRE = regexp.MustCompile(`^fastimpl-claim/v1 (claim|release) ([A-Za-z0-9._-]{1,128}) ([A-Za-z0-9._-]{1,128})$`)
+// fastimpl-claim/v1 claim|release|takeover <instance-id> <claim-id>。
+var claimLineRE = regexp.MustCompile(`^fastimpl-claim/v1 (claim|release|takeover) ([A-Za-z0-9._-]{1,128}) ([A-Za-z0-9._-]{1,128})$`)
 
 // ErrClaimLost 表示本任务的认领已失效（更早的认领出现或自己的标记被删）。
 var ErrClaimLost = errors.New("cross-machine claim lost")
@@ -81,8 +82,10 @@ type claimRecord struct {
 
 // activeClaims 按服务端时间（相同时间按数值 ID）升序回放评论，返回仍然
 // 有效的认领，最早出现的在前。同一 (author, instance, token) 只保留首次
-// 出现的位置：release 给它立墓碑后，重复的 claim 不会复活；release 只对
-// 已经出现过的同作者认领生效，因此重复 release 幂等。无关评论完全忽略。
+// 出现的位置：release/takeover 给它立墓碑后，重复的 claim 不会复活；release 只对
+// 已经出现过的同作者认领生效，因此重复 release 幂等。takeover 是人工接管
+// 标记，可释放更早出现的同 instance/token 认领（不限作者），但不影响之后的新认领。
+// 无关评论完全忽略。
 func activeClaims(comments []forge.IssueComment) ([]activeClaim, error) {
 	ordered := slices.Clone(comments)
 	slices.SortFunc(ordered, func(a, b forge.IssueComment) int {
@@ -120,6 +123,12 @@ func activeClaims(comments []forge.IssueComment) ([]activeClaim, error) {
 		case claimKindNo:
 			if rec, seen := index[key]; seen {
 				rec.released = true
+			}
+		case claimKindTakeover:
+			for _, rec := range index {
+				if rec.instance == instance && rec.token == token {
+					rec.released = true
+				}
 			}
 		}
 	}
@@ -173,7 +182,7 @@ func claimBusy(winner *activeClaim) error {
 	if winner == nil {
 		return nil
 	}
-	return fmt.Errorf("issue already claimed by instance %s (claim %s, comment %d); clear that comment by hand if it is stale",
+	return fmt.Errorf("issue already claimed by instance %s (claim %s, comment %d); use the GUI node action 重新认领给我 after confirming the worker is stale",
 		winner.instance, winner.token, winner.commentID)
 }
 

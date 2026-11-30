@@ -19,11 +19,19 @@ const (
 	NodeActionStop            NodeAction = "stop"
 	NodeActionCancel          NodeAction = "cancel"
 	NodeActionRestart         NodeAction = "restart"
+	NodeActionReclaim         NodeAction = "reclaim"
 )
+
+// attentionRequest 是发给 parked 任务 goroutine 的一次控制请求；result
+// 只用于重新认领这类调用方需要知道成败的远端写操作。
+type attentionRequest struct {
+	action NodeAction
+	result chan error
+}
 
 type attentionControl struct {
 	key     graph.Key
-	ch      chan NodeAction
+	ch      chan attentionRequest
 	confirm chan struct{}
 	done    chan struct{}
 }
@@ -79,8 +87,32 @@ func (s *Scheduler) ControlNode(ctx context.Context, key graph.Key, action NodeA
 			return "", fmt.Errorf("节点 %v 当前没有可控制的运行现场", key)
 		}
 		select {
-		case c.ch <- action:
+		case c.ch <- attentionRequest{action: action}:
 			return "控制请求已提交", nil
+		case <-c.done:
+			return "", fmt.Errorf("节点 %v 的现场已结束，请刷新后重试", key)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	case NodeActionReclaim:
+		c := s.attentionControlFor(key)
+		if c == nil {
+			return s.reclaimUnparkedNode(ctx, key)
+		}
+		result := make(chan error, 1)
+		select {
+		case c.ch <- attentionRequest{action: action, result: result}:
+		case <-c.done:
+			return "", fmt.Errorf("节点 %v 的现场已结束，请刷新后重试", key)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		select {
+		case err := <-result:
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("节点 %v 已重新认领，等待重新调度", key), nil
 		case <-c.done:
 			return "", fmt.Errorf("节点 %v 的现场已结束，请刷新后重试", key)
 		case <-ctx.Done():
@@ -158,7 +190,7 @@ func (s *Scheduler) refreshIssueState(ctx context.Context, key graph.Key) error 
 // 的收尾变量，动作可直接决定最终清理方式。
 func (s *Scheduler) parkForAttention(ctx context.Context, key graph.Key, terminalAddr, termName, reportToken, dir, branch string,
 	updateActive mergeProgress, stopAndRelease func(branch, commit string) error, attention string, finish *int, stopped *bool) taskResult {
-	control := &attentionControl{key: key, ch: make(chan NodeAction, 4), confirm: make(chan struct{}, 1), done: make(chan struct{})}
+	control := &attentionControl{key: key, ch: make(chan attentionRequest, 4), confirm: make(chan struct{}, 1), done: make(chan struct{})}
 	s.registerAttentionControl(key, control)
 	defer func() {
 		s.unregisterAttentionControl(key, control)
@@ -171,28 +203,61 @@ func (s *Scheduler) parkForAttention(ctx context.Context, key graph.Key, termina
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	s.monitorAttentionTerminal(ctx, key, terminalAddr, reportToken)
+	// 停止终端在人工动作间必须幂等：reclaim/restart 可能先成功停止终端、
+	// 随后远端步骤失败并被用户重试；重试不能再因为同一地址已不存在而
+	// 误报“停止旧终端失败”。stopped 同时写回 runTask 的收尾变量。
+	terminalStopped := *stopped
+	ensureTerminalStopped := func() bool {
+		if terminalAddr == "" || terminalStopped {
+			return true
+		}
+		if !s.stopAttentionTerminal(key, terminalAddr, termName) {
+			return false
+		}
+		terminalStopped = true
+		*stopped = true
+		return true
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return taskResult{key: key, attention: attention}
 		case <-ticker.C:
 			s.monitorAttentionTerminal(ctx, key, terminalAddr, reportToken)
-		case action := <-control.ch:
-			switch action {
+		case req := <-control.ch:
+			switch req.action {
 			case NodeActionStop:
-				if s.stopAttentionTerminal(key, terminalAddr, termName) {
+				if ensureTerminalStopped() {
 					attention += "；终端已人工停止，可重新调度"
 					s.runtime.setAttention(key, attention)
 				}
 			case NodeActionCancel:
-				if !s.stopAttentionTerminal(key, terminalAddr, termName) {
+				if !ensureTerminalStopped() {
 					continue
 				}
 				*stopped = true
 				*finish = finishNone
 				return taskResult{key: key, attention: attention + "；已人工取消"}
 			case NodeActionRestart:
-				if !s.stopAttentionTerminal(key, terminalAddr, termName) {
+				if !ensureTerminalStopped() {
+					continue
+				}
+				*stopped = true
+				*finish = finishNone
+				return taskResult{key: key, restart: true}
+			case NodeActionReclaim:
+				var err error
+				if !ensureTerminalStopped() {
+					err = fmt.Errorf("停止旧终端失败，未执行远端接管")
+				} else {
+					err = s.reclaimIssue(ctx, key)
+				}
+				if req.result != nil {
+					req.result <- err
+				}
+				if err != nil {
+					attention = "重新认领失败：" + err.Error()
+					s.runtime.setAttention(key, attention)
 					continue
 				}
 				*stopped = true

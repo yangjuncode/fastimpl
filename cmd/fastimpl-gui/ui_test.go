@@ -295,6 +295,7 @@ func TestGraphRightClickOpensNodeActionsOnlyForActionableNodes(t *testing.T) {
 	gui.Find("id:node-stop")
 	gui.Find("id:node-cancel")
 	gui.Find("id:node-restart")
+	gui.Find("id:node-reclaim")
 	if got := m.graphMenuKey.GetUntracked(); got != "1!9" {
 		t.Fatalf("menu target = %q, want 1!9", got)
 	}
@@ -308,6 +309,129 @@ func TestGraphRightClickOpensNodeActionsOnlyForActionableNodes(t *testing.T) {
 	if got := m.graphMenuKey.GetUntracked(); got != "1!10" {
 		t.Fatalf("menu target = %q, want 1!10", got)
 	}
+}
+
+// 重新认领必须经过确认框；取消确认不能把任何控制动作发给 scheduler。
+func TestGraphReclaimCancelDoesNotControlNode(t *testing.T) {
+	gui, m, sess := headless(t, app.Options{})
+	controlled := make(chan scheduler.NodeAction, 1)
+	sess.controlNodeFn = func(_ graph.Key, action scheduler.NodeAction, done func(string, error)) {
+		controlled <- action
+		if done != nil {
+			done("", nil)
+		}
+	}
+	sess.reclaimPreviewFn = func(key graph.Key, done func(scheduler.ReclaimPreview, error)) {
+		done(scheduler.ReclaimPreview{Key: key, Open: true, Assignees: []string{"old-worker"}}, nil)
+	}
+	snap := specSnapshot()
+	snap.Nodes[0].State = graph.NeedsAttention
+	loadGraph(gui, m, snap)
+
+	rightClickGraphNode(t, gui, m, "1!9")
+	gui.Press("id:node-reclaim")
+	gui.Settle()
+	gui.Find("id:reclaim-dialog")
+	gui.Press("id:reclaim-cancel")
+	gui.Settle()
+	if m.reclaimOpen.GetUntracked() {
+		t.Fatal("reclaim dialog stayed open after cancel")
+	}
+	select {
+	case action := <-controlled:
+		t.Fatalf("cancel sent control action %q", action)
+	default:
+	}
+}
+
+// 确认接管后才发送 NodeActionReclaim；动作必须使用右键时记录的节点 key，
+// 并把成功结果关闭对话框。
+func TestGraphReclaimConfirmControlsRecordedNode(t *testing.T) {
+	gui, m, sess := headless(t, app.Options{})
+	type controlCall struct {
+		key    graph.Key
+		action scheduler.NodeAction
+	}
+	controlled := make(chan controlCall, 1)
+	sess.controlNodeFn = func(key graph.Key, action scheduler.NodeAction, done func(string, error)) {
+		controlled <- controlCall{key: key, action: action}
+		if done != nil {
+			done("已重新认领", nil)
+		}
+	}
+	previewed := make(chan graph.Key, 1)
+	sess.reclaimPreviewFn = func(key graph.Key, done func(scheduler.ReclaimPreview, error)) {
+		previewed <- key
+		done(scheduler.ReclaimPreview{
+			Key: key, Open: true, Assignees: []string{"old-worker"}, InFlight: true,
+			ActiveClaims: []scheduler.ReclaimClaim{{CommentID: 77, Instance: "stale-instance", Token: "stale-token", CreatedAt: time.Now()}},
+			Attention:    "issue 已被他人领取，不抢占",
+		}, nil)
+	}
+	snap := specSnapshot()
+	snap.Nodes[0].State = graph.NeedsAttention
+	snap.Nodes[1].State = graph.Failed
+	loadGraph(gui, m, snap)
+
+	rightClickGraphNode(t, gui, m, "1!9")
+	gui.Press("id:node-reclaim")
+	gui.Settle()
+	gui.Find("id:reclaim-dialog")
+	select {
+	case key := <-previewed:
+		if key != (graph.Key{ProjectID: 1, IID: 9}) {
+			t.Fatalf("preview key = %v, want 1!9", key)
+		}
+	default:
+		t.Fatal("opening the reclaim dialog did not load a preview")
+	}
+	gui.Settle()
+	if preview := m.reclaimPreview.GetUntracked(); preview == nil || len(preview.ActiveClaims) != 1 {
+		t.Fatalf("reclaim preview = %+v, want one active stale claim", preview)
+	}
+	gui.Find("id:reclaim-warning")
+	gui.Press("id:reclaim-confirm")
+	select {
+	case call := <-controlled:
+		if call.action != scheduler.NodeActionReclaim || call.key != (graph.Key{ProjectID: 1, IID: 9}) {
+			t.Fatalf("control call = %+v, want reclaim on 1!9", call)
+		}
+	default:
+		t.Fatal("confirm did not send NodeActionReclaim")
+	}
+	gui.Settle()
+	if m.reclaimOpen.GetUntracked() {
+		t.Fatal("reclaim dialog stayed open after a successful takeover")
+	}
+}
+
+// 接管失败不能把对话框悄悄关掉：错误留在确认框中，用户可以重试或取消。
+func TestGraphReclaimFailureStaysInDialog(t *testing.T) {
+	gui, m, sess := headless(t, app.Options{})
+	sess.controlNodeFn = func(_ graph.Key, _ scheduler.NodeAction, done func(string, error)) {
+		if done != nil {
+			done("", fmt.Errorf("重新指派 issue 失败"))
+		}
+	}
+	sess.reclaimPreviewFn = func(key graph.Key, done func(scheduler.ReclaimPreview, error)) {
+		done(scheduler.ReclaimPreview{Key: key, Open: true}, nil)
+	}
+	snap := specSnapshot()
+	snap.Nodes[0].State = graph.NeedsAttention
+	loadGraph(gui, m, snap)
+
+	rightClickGraphNode(t, gui, m, "1!9")
+	gui.Press("id:node-reclaim")
+	gui.Settle()
+	gui.Press("id:reclaim-confirm")
+	gui.Settle()
+	if !m.reclaimOpen.GetUntracked() {
+		t.Fatal("reclaim dialog closed although takeover failed")
+	}
+	if got := m.reclaimError.GetUntracked(); !strings.Contains(got, "重新指派 issue 失败") {
+		t.Fatalf("reclaim error = %q, want the takeover failure", got)
+	}
+	gui.Find("id:reclaim-error")
 }
 
 // 日志-only 的全局 revision 不能重建图卡片：卡片 memo 发现自己关心的

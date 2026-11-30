@@ -380,6 +380,39 @@ func TestActiveClaimsArbitration(t *testing.T) {
 	}
 }
 
+// TestActiveClaimsTakeover takeover 是人工接管墓碑：它能释放别人发的旧
+// claim，但不能影响之后才出现的新 claim；重复 takeover 幂等，重复 claim 也不复活。
+func TestActiveClaimsTakeover(t *testing.T) {
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+	comments := []forge.IssueComment{
+		{ID: 1, AuthorID: 1, CreatedAt: at(1), Body: claimLine(claimKindYes, "box-old", "t-old")},
+		{ID: 2, AuthorID: 2, CreatedAt: at(2), Body: claimLine(claimKindTakeover, "box-old", "t-old")},
+		{ID: 3, AuthorID: 3, CreatedAt: at(3), Body: claimLine(claimKindTakeover, "box-old", "t-old")},
+		{ID: 4, AuthorID: 1, CreatedAt: at(4), Body: claimLine(claimKindYes, "box-old", "t-old")},
+	}
+	active, err := activeClaims(comments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 0 {
+		t.Fatalf("active after takeover = %+v, want none", active)
+	}
+
+	// takeover 只按时间向前生效：先 takeover、后 claim 时，新 claim 是有效 winner。
+	comments = []forge.IssueComment{
+		{ID: 1, AuthorID: 2, CreatedAt: at(1), Body: claimLine(claimKindTakeover, "box-new", "t-new")},
+		{ID: 2, AuthorID: 1, CreatedAt: at(2), Body: claimLine(claimKindYes, "box-new", "t-new")},
+	}
+	active, err = activeClaims(comments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 1 || active[0].instance != "box-new" || active[0].token != "t-new" {
+		t.Fatalf("active after later claim = %+v, want box-new/t-new", active)
+	}
+}
+
 // TestActiveClaimsRejectsUnverifiable 缺少服务端 ID/时间/author 的标记
 // 无法验证，直接报错而不是当作有效认领。
 func TestActiveClaimsRejectsUnverifiable(t *testing.T) {

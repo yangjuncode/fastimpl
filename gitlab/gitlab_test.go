@@ -13,6 +13,7 @@ import (
 // fakeRunner 记录每次 glab 调用并返回预设输出。
 type fakeRunner struct {
 	calls  [][]string
+	stdins [][]byte
 	out    map[string][]byte
 	err    error
 	prefix string // 只按参数前缀匹配 out 的键
@@ -20,6 +21,7 @@ type fakeRunner struct {
 
 func (f *fakeRunner) Run(ctx context.Context, dir string, argv []string, stdin []byte) ([]byte, error) {
 	f.calls = append(f.calls, append([]string{}, argv...))
+	f.stdins = append(f.stdins, append([]byte{}, stdin...))
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -41,6 +43,7 @@ func newTestClient(r Runner) *Client {
 		projectPath: "group/proj",
 		projectID:   42,
 		username:    "me",
+		userID:      77,
 		repoRefs:    map[int]string{},
 	}
 }
@@ -129,6 +132,23 @@ func TestClaimAdditive(t *testing.T) {
 	}
 }
 
+// TestReassignToMeViaRESTPUT 人工接管用 REST assignee_ids 替换语义，
+// body 只含当前用户数字 ID；正常 Claim 仍是 --assignee +user 的加法。
+func TestReassignToMeViaRESTPUT(t *testing.T) {
+	r := &fakeRunner{out: map[string][]byte{}}
+	if err := newTestClient(r).ReassignToMe(context.Background(), 42, 7); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(r.calls[0], " ")
+	want := "api --hostname gitlab.example.com --input - -H Content-Type: application/json -X PUT projects/group%2Fproj/issues/7"
+	if got != want {
+		t.Fatalf("reassign call = %q, want %q", got, want)
+	}
+	if string(r.stdins[0]) != `{"assignee_ids":[77]}` {
+		t.Fatalf("reassign body = %q, want current user id", r.stdins[0])
+	}
+}
+
 // TestIssueStateAssignedToMe GraphQL 应答里的受理人：本人 → AssignedToMe，
 // 他人 → AssignedToOther。
 func TestIssueStateAssignedToMe(t *testing.T) {
@@ -147,6 +167,9 @@ func TestIssueStateAssignedToMe(t *testing.T) {
 	if !info.Open || !info.AssignedToMe || info.AssignedToOther {
 		t.Fatalf("info = %+v, want open and assigned to me", info)
 	}
+	if len(info.Assignees) != 1 || info.Assignees[0] != "me" {
+		t.Fatalf("assignees = %v, want me", info.Assignees)
+	}
 
 	r = &fakeRunner{out: map[string][]byte{
 		"api --hostname gitlab.example.com --input -": reply(`{"username":"someone-else"}`),
@@ -158,5 +181,8 @@ func TestIssueStateAssignedToMe(t *testing.T) {
 	}
 	if info.AssignedToMe || !info.AssignedToOther {
 		t.Fatalf("info = %+v, want assigned to other only", info)
+	}
+	if len(info.Assignees) != 1 || info.Assignees[0] != "someone-else" {
+		t.Fatalf("assignees = %v, want someone-else", info.Assignees)
 	}
 }

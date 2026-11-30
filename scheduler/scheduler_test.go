@@ -28,14 +28,15 @@ import (
 // 评论按服务端模型保存（递增 ID、递增时间、按作者的 authorID），
 // 用于验证跨机器认领协议。
 type fakeForge struct {
-	mu       sync.Mutex
-	claimed  []graph.Key
-	doing    []graph.Key
-	done     []graph.Key
-	closed   []graph.Key
-	notes    []string
-	comments map[int][]forge.IssueComment // issue IID → 评论
-	nextID   int64
+	mu         sync.Mutex
+	claimed    []graph.Key
+	reassigned []graph.Key
+	doing      []graph.Key
+	done       []graph.Key
+	closed     []graph.Key
+	notes      []string
+	comments   map[int][]forge.IssueComment // issue IID → 评论
+	nextID     int64
 	// commentCalls 记录 IssueComments 的调用次数（barrier 用）。
 	commentCalls int
 	clock        time.Time
@@ -55,9 +56,10 @@ type fakeForge struct {
 	otherAfterClaim  map[int]bool
 	closedAfterClaim map[int]bool
 	// stateErr/stateErrAt 让第 stateErrAt 次 IssueState 调用报错。
-	stateErr   error
-	stateErrAt int
-	stateCalls int
+	stateErr    error
+	stateErrAt  int
+	stateCalls  int
+	reassignErr error
 	// claimBarrier 在读完评论后、返回前被调用（带上第几次读取与本次
 	// 读到的 claim 标记数），用来让两个实例在同一时刻竞争；nil 表示不等。
 	claimBarrier func(call, claims int)
@@ -82,10 +84,18 @@ func (f *fakeForge) IssueState(ctx context.Context, projectID, iid int) (forge.I
 		other = other || f.otherAfterClaim[iid]
 		closed = closed || f.closedAfterClaim[iid]
 	}
+	assignees := []string{}
+	if claimed {
+		assignees = append(assignees, "me")
+	}
+	if other {
+		assignees = append(assignees, "other")
+	}
 	return forge.IssueInfo{
 		Open:            !closed,
 		AssignedToMe:    claimed,
 		AssignedToOther: other,
+		Assignees:       assignees,
 		InFlight:        f.inFlight[iid],
 		DoneOnBoard:     !f.boardDirty[iid],
 	}, nil
@@ -152,6 +162,23 @@ func (f *fakeForge) Claim(ctx context.Context, projectID, iid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.claimed = append(f.claimed, graph.Key{ProjectID: projectID, IID: iid})
+	return nil
+}
+
+func (f *fakeForge) ReassignToMe(ctx context.Context, projectID, iid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reassignErr != nil {
+		return f.reassignErr
+	}
+	key := graph.Key{ProjectID: projectID, IID: iid}
+	f.reassigned = append(f.reassigned, key)
+	if !f.assignedToMe(iid) {
+		f.claimed = append(f.claimed, key)
+	}
+	delete(f.other, iid)
+	delete(f.otherAfterClaim, iid)
+	delete(f.inFlight, iid)
 	return nil
 }
 

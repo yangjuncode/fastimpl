@@ -173,6 +173,10 @@ type Scheduler struct {
 	// 自己消费，ControlNode 按 key 序列化转发。
 	attentionMu       sync.Mutex
 	attentionControls map[graph.Key]*attentionControl
+	// reclaimMu 串行化远端接管；runActive 让没有 parked control 的尾部
+	// 场景能拒绝在已结束的调度轮次里假重新入队。
+	reclaimMu sync.Mutex
+	runActive atomic.Bool
 }
 
 // New 组装调度器；所有依赖由 app 层注入，便于测试替换。
@@ -487,6 +491,8 @@ type taskResult struct {
 // Run 是调度主循环：就绪即派、完成即放，直到全部同项目工作项
 // Closed/Integrated/Failed；无就绪且无在跑但图未完成时报停滞错误。
 func (s *Scheduler) Run(ctx context.Context) error {
+	s.runActive.Store(true)
+	defer s.runActive.Store(false)
 	s.reconcileRetained(ctx)
 	defer s.stopIntegrationAgent()
 	running := make(map[graph.Key]bool)
@@ -1158,9 +1164,11 @@ func (s *Scheduler) runTask(ctx context.Context, key graph.Key, results chan<- t
 	}
 	defer func() {
 		stopHeartbeat()
-		if finish == finishKeep && res.attention != "" && s.interactiveAttention.Load() && addr != "" {
+		if res.attention != "" && s.interactiveAttention.Load() {
 			// 结果要等人工处理完才发布；先把图节点标成 needs attention，
-			// 让 GUI/监督循环在 park 期间就能看到并操作该现场。
+			// 让 GUI/监督循环在 park 期间就能看到并操作该现场。preflight
+			// 失败（没有终端）也 park：否则 GUI 菜单没有控制通道，且调度
+			// 主循环可能在用户接管前已经 stalled 退出。
 			s.g.SetState(key, graph.NeedsAttention)
 			res = s.parkForAttention(ctx, key, addr, termName, reportToken, dir, branch, updateActive, stopAndRelease, res.attention, &finish, &stopped)
 		}

@@ -16,7 +16,7 @@ import (
 )
 
 // Markdown 快照必须给 agent 有效上下文，同时过滤 fastimpl 自己的
-// claim/release 协议评论和 forge 系统自动状态变更；文件按 projectID-IID
+// claim/release/takeover 协议评论和 forge 系统自动状态变更；文件按 projectID-IID
 // 命名，避免跨项目 blocker 撞名。
 func TestWriteAllFiltersNoiseAndWritesMarkdown(t *testing.T) {
 	dir := t.TempDir()
@@ -29,6 +29,7 @@ func TestWriteAllFiltersNoiseAndWritesMarkdown(t *testing.T) {
 	store := NewStore()
 	store.Put(key, "正文第一行\n\n**不要漏掉边界**", []forge.IssueComment{
 		{ID: 1, CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Body: "fastimpl-claim/v1 claim box token"},
+		{ID: 6, CreatedAt: time.Date(2026, 1, 2, 3, 4, 10, 0, time.UTC), Body: "fastimpl-claim/v1 takeover box token"},
 		{ID: 2, CreatedAt: time.Date(2026, 1, 2, 3, 4, 6, 0, time.UTC), Body: "changed the status to In progress", System: true},
 		{ID: 3, CreatedAt: time.Date(2026, 1, 2, 3, 4, 7, 0, time.UTC), Body: "补充：空 password 也要处理"},
 		{ID: 4, CreatedAt: time.Date(2026, 1, 2, 3, 4, 8, 0, time.UTC), Body: "   \n\t"},
